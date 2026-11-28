@@ -1,81 +1,92 @@
-import pandas as pd
-import foundit, jobstreet
-from sqlalchemy import create_engine, text
-from sqlalchemy import inspect
+import argparse
+import os
 
-engine = create_engine("postgresql+psycopg2://johnjefferson:june12006@localhost:5432/jobapplidb")
+import pandas as pd
+from sqlalchemy import create_engine, inspect, text
+
+import foundit
+import jobstreet
+
+
+SCRAPERS = {
+    "jobstreet": jobstreet.jobStreetScraper,
+    "foundit": foundit.founditScraper,
+}
+
 
 def sendData(dfName, count):
-    df = []
-    if(dfName == "jobstreet"):
-        df = pd.DataFrame(jobstreet.jobStreetScraper(count))
-    else:
-        df = pd.DataFrame(foundit.founditScraper(count))
-    table_name = f"{dfName}_raw_table"
-    temp_table = f"temp_{dfName}_incoming"
+    if dfName not in SCRAPERS:
+        raise ValueError(f"Unsupported source: {dfName}")
+    if count < 1:
+        raise ValueError("count must be a positive integer.")
 
-    inspector = inspect(engine)
-    table_exists = inspector.has_table(table_name, schema="bronze")
-    if not table_exists:
-        # First time — no existing data to compare against, just insert everything
-        new_df = df
-    else:
-        with engine.begin() as conn:
-            df.to_sql(
-                name= temp_table,
-                schema="bronze",
-                con=conn,
-                if_exists="replace",
-                index=False
-            )
-            filtered_rows_query = text(f"""            SELECT t.*
-                FROM bronze.{temp_table} t
-                LEFT JOIN bronze.{table_name} b
-                    ON t.link = b.link
-                WHERE b.link IS NULL;
-            """)
-            new_df = pd.read_sql(filtered_rows_query, conn)
-            conn.execute(text(f"DROP TABLE IF EXISTS {temp_table};"))
-    if new_df.empty:
-        print(f"No new rows for {dfName} — all links already exist.")
-        return
-    
-    new_df.to_sql(
-        name=table_name,
-        schema="bronze",
-        con=engine,
-        if_exists="append",
-        index=False
-    )
-    if (len(new_df) < count):
-        sendData(dfName, (count - len(new_df)))
-    print(f"Inserted {len(new_df)} new rows into {table_name}.")
-
-sendData("jobstreet", 10)
-sendData("foundit", 10)
-
-
-"""def sendData(df, dfName):
-    df['ID'] = df.index + 1
-
-    jobTitleTable = df[["ID", "title"]].copy()
-    skillsTable = df[['ID', 'skills']].copy()
-    QualificationsTable = df[['ID', 'qualifications']].copy()
-    single_Val_Col_Table = df.drop(columns=["title", 'description', 'skills', 'qualifications']).copy()
-    tables = {
-        f"{dfName}_raw_job_title": jobTitleTable,
-        f"{dfName}_raw_skills": skillsTable,
-        f"{dfName}_raw_qualifications": QualificationsTable,
-        f"{dfName}_raw_single_val_table": single_Val_Col_Table
-    }
-
-    for table_name, table_df in tables.items():
-        table_df.to_sql(
-            name=table_name,
-            schema="bronze",
-            con=engine,
-            if_exists="append",
-            index=False
+    database_url = os.environ.get("JOBAPPLI_DATABASE_URL")
+    if not database_url:
+        raise RuntimeError(
+            "Set JOBAPPLI_DATABASE_URL in the Airflow task environment."
         )
-sendData(jobStreetDF, "jobstreet")
-sendData(foundItDF, "foundt")"""
+
+    jobs = SCRAPERS[dfName](count)
+    if not jobs:
+        print(f"No job postings were scraped from {dfName}.")
+        return 0
+
+    jobs_df = pd.DataFrame(jobs)
+    if "link" not in jobs_df.columns:
+        raise ValueError(f"The {dfName} scraper returned rows without a link.")
+    jobs_df = jobs_df.dropna(subset=["link"]).drop_duplicates(
+        subset=["link"], keep="first"
+    )
+    if jobs_df.empty:
+        print(f"No valid job links were scraped from {dfName}.")
+        return 0
+
+    table_name = f"{dfName}_raw_table"
+    engine = create_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.execute(text('CREATE SCHEMA IF NOT EXISTS "bronze"'))
+            if inspect(connection).has_table(table_name, schema="bronze"):
+                result = connection.execute(
+                    text(f'SELECT "link" FROM "bronze"."{table_name}"')
+                )
+                existing_links = {row[0] for row in result}
+                jobs_df = jobs_df.loc[~jobs_df["link"].isin(existing_links)]
+
+            if jobs_df.empty:
+                print(f"No new rows for {dfName}; all scraped links already exist.")
+                return 0
+
+            jobs_df.to_sql(
+                name=table_name,
+                schema="bronze",
+                con=connection,
+                if_exists="append",
+                index=False,
+            )
+            inserted_count = len(jobs_df)
+    finally:
+        engine.dispose()
+
+    print(f"Inserted {inserted_count} new rows into bronze.{table_name}.")
+    return inserted_count
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Scrape job postings and load them into PostgreSQL."
+    )
+    parser.add_argument("--platform", choices=SCRAPERS, action="append")
+    parser.add_argument("--count", type=int, default=10)
+    args = parser.parse_args()
+
+    if args.count < 1:
+        parser.error("--count must be a positive integer.")
+
+    platforms = args.platform or list(SCRAPERS)
+    for platform in platforms:
+        sendData(platform, args.count)
+
+
+if __name__ == "__main__":
+    main()
